@@ -122,9 +122,9 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let total = match args.as_slice() {
-        [_, arg] => match parse_duration(arg) {
-            Some(d) => d,
+    let deadline = match args.as_slice() {
+        [_, arg] => match parse_duration(arg).and_then(|d| Instant::now().checked_add(d)) {
+            Some(deadline) => deadline,
             None => {
                 eprintln!("vsleep: invalid duration: {arg}");
                 return ExitCode::from(2);
@@ -138,15 +138,10 @@ fn main() -> ExitCode {
 
     let display = Arc::new(Mutex::new(Display {
         enabled: io::stderr().is_terminal(),
-        deadline: Instant::now() + total,
+        deadline,
     }));
     spawn_signal_thread(Arc::clone(&display));
-
-    let deadline = {
-        let d = display.lock().unwrap();
-        d.start();
-        d.deadline
-    };
+    display.lock().unwrap().start();
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
