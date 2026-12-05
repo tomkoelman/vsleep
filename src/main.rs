@@ -58,7 +58,9 @@ impl Display {
             return;
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let line = self.format.replace(PLACEHOLDER, &format_remaining(remaining));
+        let line = self
+            .format
+            .replace(PLACEHOLDER, &format_remaining(remaining));
         let text = format!("{CLEAR_LINE}{HIDE_CURSOR}{line}");
         self.drawn |= self.write(&text);
     }
@@ -133,7 +135,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError>
         if let Some(value) = arg.strip_prefix("--format=") {
             format = Some(value.to_owned());
         } else if arg == "--format" {
-            let value = args.next().ok_or(ArgsError::Invalid("--format needs a value".into()))?;
+            let value = args
+                .next()
+                .ok_or(ArgsError::Invalid("--format needs a value".into()))?;
             format = Some(value);
         } else if arg.starts_with("--") {
             return Err(ArgsError::Invalid(format!("unknown option: {arg}")));
@@ -144,9 +148,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError>
     let [duration] = durations.as_slice() else {
         return Err(ArgsError::Usage);
     };
-    let duration =
-        parse_duration(duration).ok_or_else(|| ArgsError::Invalid(format!("invalid duration: {duration}")))?;
-    Ok(Args { duration, format: format.unwrap_or_else(|| PLACEHOLDER.to_owned()) })
+    let duration = parse_duration(duration)
+        .ok_or_else(|| ArgsError::Invalid(format!("invalid duration: {duration}")))?;
+    Ok(Args {
+        duration,
+        format: format.unwrap_or_else(|| PLACEHOLDER.to_owned()),
+    })
 }
 
 fn sigset(signals: &[libc::c_int]) -> libc::sigset_t {
@@ -170,27 +177,29 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
 
-    thread::spawn(move || loop {
-        let mut sig: libc::c_int = 0;
-        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
-            continue;
-        }
-        let mut guard = display.lock().unwrap_or_else(|e| e.into_inner());
-        guard.erase();
-        if sig == libc::SIGTSTP {
-            // Suspend with the terminal clean; redraw once continued (a no-op
-            // if continued with `bg`).
-            unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
-            guard.draw();
-            continue;
-        }
-        // Die from the signal itself so the parent shell sees the real cause.
-        unsafe {
-            libc::signal(sig, libc::SIG_DFL);
-            let one = sigset(&[sig]);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
-            libc::raise(sig);
-            libc::_exit(128 + sig);
+    thread::spawn(move || {
+        loop {
+            let mut sig: libc::c_int = 0;
+            if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+                continue;
+            }
+            let mut guard = display.lock().unwrap_or_else(|e| e.into_inner());
+            guard.erase();
+            if sig == libc::SIGTSTP {
+                // Suspend with the terminal clean; redraw once continued (a no-op
+                // if continued with `bg`).
+                unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+                guard.draw();
+                continue;
+            }
+            // Die from the signal itself so the parent shell sees the real cause.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                let one = sigset(&[sig]);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
+                libc::raise(sig);
+                libc::_exit(128 + sig);
+            }
         }
     });
 }
@@ -259,22 +268,37 @@ mod tests {
     }
 
     fn ok(secs: u64, format: &str) -> Result<Args, ArgsError> {
-        Ok(Args { duration: Duration::from_secs(secs), format: format.into() })
+        Ok(Args {
+            duration: Duration::from_secs(secs),
+            format: format.into(),
+        })
     }
 
     #[test]
     fn parses_args() {
         assert_eq!(parse(&["5"]), ok(5, "{}"));
-        assert_eq!(parse(&["--format", "Sleeping for {}...", "5"]), ok(5, "Sleeping for {}..."));
+        assert_eq!(
+            parse(&["--format", "Sleeping for {}...", "5"]),
+            ok(5, "Sleeping for {}...")
+        );
         assert_eq!(parse(&["5", "--format", "{} left"]), ok(5, "{} left"));
         assert_eq!(parse(&["--format=wait {}", "1m"]), ok(60, "wait {}"));
         assert_eq!(parse(&["--format=", "5"]), ok(5, ""));
         assert_eq!(parse(&[]), Err(ArgsError::Empty));
         assert_eq!(parse(&["--format", "x"]), Err(ArgsError::Usage));
         assert_eq!(parse(&["1", "2"]), Err(ArgsError::Usage));
-        assert_eq!(parse(&["5", "--format"]), Err(ArgsError::Invalid("--format needs a value".into())));
-        assert_eq!(parse(&["--fmt", "5"]), Err(ArgsError::Invalid("unknown option: --fmt".into())));
-        assert_eq!(parse(&["abc"]), Err(ArgsError::Invalid("invalid duration: abc".into())));
+        assert_eq!(
+            parse(&["5", "--format"]),
+            Err(ArgsError::Invalid("--format needs a value".into()))
+        );
+        assert_eq!(
+            parse(&["--fmt", "5"]),
+            Err(ArgsError::Invalid("unknown option: --fmt".into()))
+        );
+        assert_eq!(
+            parse(&["abc"]),
+            Err(ArgsError::Invalid("invalid duration: abc".into()))
+        );
     }
 
     #[test]
@@ -287,6 +311,9 @@ mod tests {
         assert_eq!(f(90), "1m30s");
         assert_eq!(f(3661), "1h1m1s");
         assert_eq!(f(3 * 86400 + 12 * 60), "3d12m");
-        assert_eq!(f(2 * 604800 + 3 * 86400 + 4 * 3600 + 5 * 60 + 30), "2w3d4h5m30s");
+        assert_eq!(
+            f(2 * 604800 + 3 * 86400 + 4 * 3600 + 5 * 60 + 30),
+            "2w3d4h5m30s"
+        );
     }
 }
