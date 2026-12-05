@@ -22,26 +22,31 @@ struct Display {
 }
 
 impl Display {
+    /// Writes only while we own the terminal: a background job (started with
+    /// `&`, or resumed with `bg`) must not draw over or clear the shell prompt.
     fn write(&self, s: &str) {
-        if self.enabled {
+        if self.enabled && is_foreground() {
             let mut err = io::stderr().lock();
             let _ = err.write_all(s.as_bytes());
             let _ = err.flush();
         }
     }
 
+    /// Hides the cursor on every draw, so a job that moves from the background
+    /// to the foreground (`fg`) ends up hidden without separate bookkeeping.
     fn draw(&self) {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        self.write(&format!("{CLEAR_LINE}{}", format_remaining(remaining)));
-    }
-
-    fn start(&self) {
-        self.write(HIDE_CURSOR);
+        self.write(&format!("{CLEAR_LINE}{HIDE_CURSOR}{}", format_remaining(remaining)));
     }
 
     fn erase(&self) {
         self.write(&format!("{CLEAR_LINE}{SHOW_CURSOR}"));
     }
+}
+
+/// True when our process group is the foreground group of stderr's terminal.
+fn is_foreground() -> bool {
+    unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) == libc::getpgrp() }
 }
 
 /// Whole seconds left, rounded up, so the display ends on "1" and never shows "0".
@@ -103,9 +108,9 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
         let guard = display.lock().unwrap_or_else(|e| e.into_inner());
         guard.erase();
         if sig == libc::SIGTSTP {
-            // Suspend with the terminal clean; redraw once continued.
+            // Suspend with the terminal clean; redraw once continued (a no-op
+            // if continued with `bg`).
             unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
-            guard.start();
             guard.draw();
             continue;
         }
@@ -141,7 +146,6 @@ fn main() -> ExitCode {
         deadline,
     }));
     spawn_signal_thread(Arc::clone(&display));
-    display.lock().unwrap().start();
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
