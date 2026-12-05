@@ -10,7 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "usage: vsleep SECONDS  (suffixes s, m, h, d allowed)";
+const USAGE: &str = "\
+usage: vsleep [--format TEXT] SECONDS  (suffixes s, m, h, d allowed)
+  --format TEXT  countdown text; {} is replaced by the time left,
+                 e.g. --format 'Sleeping for {}...'";
+
+/// Placeholder in `--format` that is replaced by the time left.
+const PLACEHOLDER: &str = "{}";
 
 const CLEAR_LINE: &str = "\r\x1b[2K";
 const HIDE_CURSOR: &str = "\x1b[?25l";
@@ -22,6 +28,7 @@ const TERMINATING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP
 struct Display {
     enabled: bool,
     deadline: Instant,
+    format: String,
     /// Set by `finish`; afterwards nothing is drawn, so a signal arriving
     /// between the final erase and process exit cannot leave output behind.
     finished: bool,
@@ -51,7 +58,8 @@ impl Display {
             return;
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let text = format!("{CLEAR_LINE}{HIDE_CURSOR}{}", format_remaining(remaining));
+        let line = self.format.replace(PLACEHOLDER, &format_remaining(remaining));
+        let text = format!("{CLEAR_LINE}{HIDE_CURSOR}{line}");
         self.drawn |= self.write(&text);
     }
 
@@ -94,6 +102,51 @@ fn parse_duration(arg: &str) -> Option<Duration> {
     };
     let secs = num.parse::<f64>().ok()? * mult;
     Duration::try_from_secs_f64(secs).ok()
+}
+
+#[derive(Debug, PartialEq)]
+struct Args {
+    duration: Duration,
+    format: String,
+}
+
+#[derive(Debug, PartialEq)]
+enum ArgsError {
+    /// No arguments at all: show the version along with the usage.
+    Empty,
+    /// Wrong number of arguments: show the usage.
+    Usage,
+    /// Any other problem, with a message.
+    Invalid(String),
+}
+
+/// Parses the arguments after the program name. `--format` may come before or
+/// after the duration, as `--format TEXT` or `--format=TEXT`.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError> {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_none() {
+        return Err(ArgsError::Empty);
+    }
+    let mut format = None;
+    let mut durations = Vec::new();
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--format=") {
+            format = Some(value.to_owned());
+        } else if arg == "--format" {
+            let value = args.next().ok_or(ArgsError::Invalid("--format needs a value".into()))?;
+            format = Some(value);
+        } else if arg.starts_with("--") {
+            return Err(ArgsError::Invalid(format!("unknown option: {arg}")));
+        } else {
+            durations.push(arg);
+        }
+    }
+    let [duration] = durations.as_slice() else {
+        return Err(ArgsError::Usage);
+    };
+    let duration =
+        parse_duration(duration).ok_or_else(|| ArgsError::Invalid(format!("invalid duration: {duration}")))?;
+    Ok(Args { duration, format: format.unwrap_or_else(|| PLACEHOLDER.to_owned()) })
 }
 
 fn sigset(signals: &[libc::c_int]) -> libc::sigset_t {
@@ -143,22 +196,20 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let deadline = match args.as_slice() {
-        [_, arg] => match parse_duration(arg).and_then(|d| Instant::now().checked_add(d)) {
-            Some(deadline) => deadline,
-            None => {
-                eprintln!("vsleep: invalid duration: {arg}");
-                return ExitCode::from(2);
-            }
-        },
-        [_] => {
-            eprintln!("vsleep {VERSION}");
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
+    let args = parse_args(std::env::args().skip(1)).and_then(|args| {
+        match Instant::now().checked_add(args.duration) {
+            Some(deadline) => Ok((deadline, args.format)),
+            None => Err(ArgsError::Invalid("duration too large".into())),
         }
-        _ => {
-            eprintln!("{USAGE}");
+    });
+    let (deadline, format) = match args {
+        Ok(ok) => ok,
+        Err(err) => {
+            match err {
+                ArgsError::Empty => eprintln!("vsleep {VERSION}\n{USAGE}"),
+                ArgsError::Usage => eprintln!("{USAGE}"),
+                ArgsError::Invalid(msg) => eprintln!("vsleep: {msg}"),
+            }
             return ExitCode::from(2);
         }
     };
@@ -166,6 +217,7 @@ fn main() -> ExitCode {
     let display = Arc::new(Mutex::new(Display {
         enabled: io::stderr().is_terminal(),
         deadline,
+        format,
         finished: false,
         drawn: false,
     }));
@@ -200,6 +252,29 @@ mod tests {
         assert_eq!(parse_duration("-1"), None);
         assert_eq!(parse_duration("abc"), None);
         assert_eq!(parse_duration(""), None);
+    }
+
+    fn parse(args: &[&str]) -> Result<Args, ArgsError> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    fn ok(secs: u64, format: &str) -> Result<Args, ArgsError> {
+        Ok(Args { duration: Duration::from_secs(secs), format: format.into() })
+    }
+
+    #[test]
+    fn parses_args() {
+        assert_eq!(parse(&["5"]), ok(5, "{}"));
+        assert_eq!(parse(&["--format", "Sleeping for {}...", "5"]), ok(5, "Sleeping for {}..."));
+        assert_eq!(parse(&["5", "--format", "{} left"]), ok(5, "{} left"));
+        assert_eq!(parse(&["--format=wait {}", "1m"]), ok(60, "wait {}"));
+        assert_eq!(parse(&["--format=", "5"]), ok(5, ""));
+        assert_eq!(parse(&[]), Err(ArgsError::Empty));
+        assert_eq!(parse(&["--format", "x"]), Err(ArgsError::Usage));
+        assert_eq!(parse(&["1", "2"]), Err(ArgsError::Usage));
+        assert_eq!(parse(&["5", "--format"]), Err(ArgsError::Invalid("--format needs a value".into())));
+        assert_eq!(parse(&["--fmt", "5"]), Err(ArgsError::Invalid("unknown option: --fmt".into())));
+        assert_eq!(parse(&["abc"]), Err(ArgsError::Invalid("invalid duration: abc".into())));
     }
 
     #[test]
