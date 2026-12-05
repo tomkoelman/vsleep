@@ -1,0 +1,12 @@
+repos:
+  - repo: local
+    hooks:
+      # Brings Cargo.lock in sync with Cargo.toml (e.g. after a version bump)
+      # without upgrading any dependencies. If the lock file changes, the
+      # commit is stopped so the updated Cargo.lock can be staged.
+      - id: cargo-lock
+        name: update Cargo.lock
+        entry: cargo update --workspace
+        language: system
+        files: ^Cargo\.(toml|lock)$
+        pass_filenames: false

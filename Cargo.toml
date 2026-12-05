@@ -1,7 +1,16 @@
 [package]
 name = "vsleep"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 
 [dependencies]
 libc = "0.2.191"
+
+# Optimize the release binary for size; it spends its life asleep, so speed
+# is irrelevant. Most of what remains is the Rust standard library.
+[profile.release]
+strip = true
+lto = true
+opt-level = "s"
+codegen-units = 1
+panic = "abort"
