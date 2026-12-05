@@ -73,21 +73,14 @@ fn is_foreground() -> bool {
     unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) == libc::getpgrp() }
 }
 
-/// Whole seconds left, rounded up, so the display ends on "1" and never shows "0".
+/// Whole seconds left, rounded up, so the display ends on "1s" and never shows "0s".
 fn ceil_secs(d: Duration) -> u64 {
     d.as_secs() + u64::from(d.subsec_nanos() > 0)
 }
 
+/// Formats like the nice-duration Python module: "2w3d4h5m30s", zero units omitted.
 fn format_remaining(d: Duration) -> String {
-    let s = ceil_secs(d);
-    let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else if m > 0 {
-        format!("{m}:{s:02}")
-    } else {
-        format!("{s}")
-    }
+    compound_duration::format_wdhms(ceil_secs(d))
 }
 
 /// Parses "10", "2.5", "90s", "5m", "1.5h", "1d".
@@ -211,9 +204,14 @@ mod tests {
 
     #[test]
     fn formats_remaining() {
-        assert_eq!(format_remaining(Duration::from_millis(100)), "1");
-        assert_eq!(format_remaining(Duration::from_secs(59)), "59");
-        assert_eq!(format_remaining(Duration::from_secs(60)), "1:00");
-        assert_eq!(format_remaining(Duration::from_secs(3661)), "1:01:01");
+        let f = |s| format_remaining(Duration::from_secs(s));
+        assert_eq!(format_remaining(Duration::from_millis(100)), "1s");
+        assert_eq!(format_remaining(Duration::from_millis(59_500)), "1m");
+        assert_eq!(f(59), "59s");
+        assert_eq!(f(60), "1m");
+        assert_eq!(f(90), "1m30s");
+        assert_eq!(f(3661), "1h1m1s");
+        assert_eq!(f(3 * 86400 + 12 * 60), "3d12m");
+        assert_eq!(f(2 * 604800 + 3 * 86400 + 4 * 3600 + 5 * 60 + 30), "2w3d4h5m30s");
     }
 }

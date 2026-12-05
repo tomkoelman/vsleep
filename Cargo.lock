@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "compound_duration"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "926a40ee3ee5b588feebd388d41076b74e7cc651d92ab78ab5f1f0f52f741632"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10,7 +16,8 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "vsleep"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
+ "compound_duration",
  "libc",
 ]

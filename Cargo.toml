@@ -1,9 +1,10 @@
 [package]
 name = "vsleep"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 
 [dependencies]
+compound_duration = "2"
 libc = "0.2.191"
 
 # Optimize the release binary for size; it spends its life asleep, so speed
