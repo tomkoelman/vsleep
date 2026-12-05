@@ -3,11 +3,14 @@
 //! The countdown is drawn on stderr (only when it is a terminal) and is
 //! erased when the sleep finishes or when the process is interrupted.
 
+mod format;
+
+use format::{Piece, ceil_secs};
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: vsleep [--format TEXT] DURATION";
@@ -25,14 +28,18 @@ s (seconds), m (minutes), h (hours) or d (days). Decimals are allowed,
 e.g. 10, 2.5, 90s, 5m, 1.5h, 1d.
 
 Options:
-  --format TEXT  countdown text; {} is replaced by the time left,
-                 e.g. --format 'Sleeping for {}...'
+  --format TEXT  countdown text, with these placeholders:
+                   {} or {left}  time left, e.g. 1h2m3s
+                   {end}         end time: 14:32:10 if today,
+                                 Sun 14:32:10 within a week,
+                                 else 2026-12-24 14:32:10
+                   {end:FMT}     end time with strftime codes (as in
+                                 date +FMT), e.g. {end:%H:%M}
+                   {{ and }}     a literal { or }
+                 e.g. --format 'Sleeping for {} until {end}'
   --help         show this help and exit
   --version      show the version and exit"
 );
-
-/// Placeholder in `--format` that is replaced by the time left.
-const PLACEHOLDER: &str = "{}";
 
 const CLEAR_LINE: &str = "\r\x1b[2K";
 const HIDE_CURSOR: &str = "\x1b[?25l";
@@ -44,7 +51,7 @@ const TERMINATING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP
 struct Display {
     enabled: bool,
     deadline: Instant,
-    format: String,
+    format: Vec<Piece>,
     /// Set by `finish`; afterwards nothing is drawn, so a signal arriving
     /// between the final erase and process exit cannot leave output behind.
     finished: bool,
@@ -74,9 +81,7 @@ impl Display {
             return;
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let line = self
-            .format
-            .replace(PLACEHOLDER, &format_remaining(remaining));
+        let line = format::render(&self.format, remaining, SystemTime::now());
         let text = format!("{CLEAR_LINE}{HIDE_CURSOR}{line}");
         self.drawn |= self.write(&text);
     }
@@ -99,16 +104,6 @@ fn is_foreground() -> bool {
     unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) == libc::getpgrp() }
 }
 
-/// Whole seconds left, rounded up, so the display ends on "1s" and never shows "0s".
-fn ceil_secs(d: Duration) -> u64 {
-    d.as_secs() + u64::from(d.subsec_nanos() > 0)
-}
-
-/// Formats like the nice-duration Python module: "2w3d4h5m30s", zero units omitted.
-fn format_remaining(d: Duration) -> String {
-    compound_duration::format_wdhms(ceil_secs(d))
-}
-
 /// Parses "10", "2.5", "90s", "5m", "1.5h", "1d".
 fn parse_duration(arg: &str) -> Option<Duration> {
     let (num, mult) = match arg.char_indices().last()? {
@@ -125,7 +120,7 @@ fn parse_duration(arg: &str) -> Option<Duration> {
 #[derive(Debug, PartialEq)]
 struct Args {
     duration: Duration,
-    format: String,
+    format: Vec<Piece>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -178,10 +173,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ArgsErr
     };
     let duration = parse_duration(duration)
         .ok_or_else(|| ArgsError::Invalid(format!("invalid duration: {duration}")))?;
-    Ok(Command::Sleep(Args {
-        duration,
-        format: format.unwrap_or_else(|| PLACEHOLDER.to_owned()),
-    }))
+    let format = match format {
+        Some(template) => format::parse(&template)
+            .map_err(|e| ArgsError::Invalid(format!("invalid --format: {e}")))?,
+        None => vec![Piece::Left],
+    };
+    Ok(Command::Sleep(Args { duration, format }))
 }
 
 fn sigset(signals: &[libc::c_int]) -> libc::sigset_t {
@@ -232,6 +229,11 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
     });
 }
 
+// POSIX, but not exported by the libc crate on every platform.
+unsafe extern "C" {
+    fn tzset();
+}
+
 /// Reports a command-line error on stderr and returns the exit code for it.
 fn args_error(err: ArgsError) -> ExitCode {
     match err {
@@ -258,6 +260,8 @@ fn main() -> ExitCode {
     let Some(deadline) = Instant::now().checked_add(args.duration) else {
         return args_error(ArgsError::Invalid("duration too large".into()));
     };
+    // Load the time zone (honouring TZ) before any {end} is rendered.
+    unsafe { tzset() };
 
     let display = Arc::new(Mutex::new(Display {
         enabled: io::stderr().is_terminal(),
@@ -306,7 +310,7 @@ mod tests {
     fn ok(secs: u64, format: &str) -> Result<Command, ArgsError> {
         Ok(Command::Sleep(Args {
             duration: Duration::from_secs(secs),
-            format: format.into(),
+            format: format::parse(format).unwrap(),
         }))
     }
 
@@ -346,21 +350,11 @@ mod tests {
             parse(&["abc"]),
             Err(ArgsError::Invalid("invalid duration: abc".into()))
         );
-    }
-
-    #[test]
-    fn formats_remaining() {
-        let f = |s| format_remaining(Duration::from_secs(s));
-        assert_eq!(format_remaining(Duration::from_millis(100)), "1s");
-        assert_eq!(format_remaining(Duration::from_millis(59_500)), "1m");
-        assert_eq!(f(59), "59s");
-        assert_eq!(f(60), "1m");
-        assert_eq!(f(90), "1m30s");
-        assert_eq!(f(3661), "1h1m1s");
-        assert_eq!(f(3 * 86400 + 12 * 60), "3d12m");
         assert_eq!(
-            f(2 * 604800 + 3 * 86400 + 4 * 3600 + 5 * 60 + 30),
-            "2w3d4h5m30s"
+            parse(&["--format", "{foo}", "5"]),
+            Err(ArgsError::Invalid(
+                "invalid --format: unknown placeholder {foo}".into()
+            ))
         );
     }
 }
