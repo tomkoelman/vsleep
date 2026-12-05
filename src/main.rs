@@ -10,10 +10,26 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "\
-usage: vsleep [--format TEXT] SECONDS  (suffixes s, m, h, d allowed)
+const USAGE: &str = "usage: vsleep [--format TEXT] DURATION";
+const TRY_HELP: &str = "Try 'vsleep --help' for more information.";
+const HELP: &str = concat!(
+    "vsleep ",
+    env!("CARGO_PKG_VERSION"),
+    "
+Sleep for DURATION while showing a countdown on the terminal.
+
+usage: vsleep [--format TEXT] DURATION
+
+DURATION is a number of seconds, optionally followed by a unit:
+s (seconds), m (minutes), h (hours) or d (days). Decimals are allowed,
+e.g. 10, 2.5, 90s, 5m, 1.5h, 1d.
+
+Options:
   --format TEXT  countdown text; {} is replaced by the time left,
-                 e.g. --format 'Sleeping for {}...'";
+                 e.g. --format 'Sleeping for {}...'
+  --help         show this help and exit
+  --version      show the version and exit"
+);
 
 /// Placeholder in `--format` that is replaced by the time left.
 const PLACEHOLDER: &str = "{}";
@@ -113,6 +129,13 @@ struct Args {
 }
 
 #[derive(Debug, PartialEq)]
+enum Command {
+    Sleep(Args),
+    Help,
+    Version,
+}
+
+#[derive(Debug, PartialEq)]
 enum ArgsError {
     /// No arguments at all: show the version along with the usage.
     Empty,
@@ -123,8 +146,9 @@ enum ArgsError {
 }
 
 /// Parses the arguments after the program name. `--format` may come before or
-/// after the duration, as `--format TEXT` or `--format=TEXT`.
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError> {
+/// after the duration, as `--format TEXT` or `--format=TEXT`. `--help` and
+/// `--version` win wherever they appear, as in GNU tools.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ArgsError> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_none() {
         return Err(ArgsError::Empty);
@@ -139,6 +163,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError>
                 .next()
                 .ok_or(ArgsError::Invalid("--format needs a value".into()))?;
             format = Some(value);
+        } else if arg == "--help" {
+            return Ok(Command::Help);
+        } else if arg == "--version" {
+            return Ok(Command::Version);
         } else if arg.starts_with("--") {
             return Err(ArgsError::Invalid(format!("unknown option: {arg}")));
         } else {
@@ -150,10 +178,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError>
     };
     let duration = parse_duration(duration)
         .ok_or_else(|| ArgsError::Invalid(format!("invalid duration: {duration}")))?;
-    Ok(Args {
+    Ok(Command::Sleep(Args {
         duration,
         format: format.unwrap_or_else(|| PLACEHOLDER.to_owned()),
-    })
+    }))
 }
 
 fn sigset(signals: &[libc::c_int]) -> libc::sigset_t {
@@ -204,29 +232,37 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
     });
 }
 
+/// Reports a command-line error on stderr and returns the exit code for it.
+fn args_error(err: ArgsError) -> ExitCode {
+    match err {
+        ArgsError::Empty => eprintln!("vsleep {VERSION}\n{USAGE}\n{TRY_HELP}"),
+        ArgsError::Usage => eprintln!("{USAGE}\n{TRY_HELP}"),
+        ArgsError::Invalid(msg) => eprintln!("vsleep: {msg}\n{TRY_HELP}"),
+    }
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
-    let args = parse_args(std::env::args().skip(1)).and_then(|args| {
-        match Instant::now().checked_add(args.duration) {
-            Some(deadline) => Ok((deadline, args.format)),
-            None => Err(ArgsError::Invalid("duration too large".into())),
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(Command::Sleep(args)) => args,
+        Ok(Command::Help) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
         }
-    });
-    let (deadline, format) = match args {
-        Ok(ok) => ok,
-        Err(err) => {
-            match err {
-                ArgsError::Empty => eprintln!("vsleep {VERSION}\n{USAGE}"),
-                ArgsError::Usage => eprintln!("{USAGE}"),
-                ArgsError::Invalid(msg) => eprintln!("vsleep: {msg}"),
-            }
-            return ExitCode::from(2);
+        Ok(Command::Version) => {
+            println!("vsleep {VERSION}");
+            return ExitCode::SUCCESS;
         }
+        Err(err) => return args_error(err),
+    };
+    let Some(deadline) = Instant::now().checked_add(args.duration) else {
+        return args_error(ArgsError::Invalid("duration too large".into()));
     };
 
     let display = Arc::new(Mutex::new(Display {
         enabled: io::stderr().is_terminal(),
         deadline,
-        format,
+        format: args.format,
         finished: false,
         drawn: false,
     }));
@@ -263,15 +299,26 @@ mod tests {
         assert_eq!(parse_duration(""), None);
     }
 
-    fn parse(args: &[&str]) -> Result<Args, ArgsError> {
+    fn parse(args: &[&str]) -> Result<Command, ArgsError> {
         parse_args(args.iter().map(|s| s.to_string()))
     }
 
-    fn ok(secs: u64, format: &str) -> Result<Args, ArgsError> {
-        Ok(Args {
+    fn ok(secs: u64, format: &str) -> Result<Command, ArgsError> {
+        Ok(Command::Sleep(Args {
             duration: Duration::from_secs(secs),
             format: format.into(),
-        })
+        }))
+    }
+
+    #[test]
+    fn parses_help_and_version() {
+        assert_eq!(parse(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse(&["--version"]), Ok(Command::Version));
+        // They win over anything else on the command line, even invalid input.
+        assert_eq!(parse(&["5", "--help"]), Ok(Command::Help));
+        assert_eq!(parse(&["abc", "--version"]), Ok(Command::Version));
+        // ...except as the value of --format.
+        assert_eq!(parse(&["--format", "--help", "5"]), ok(5, "--help"));
     }
 
     #[test]
