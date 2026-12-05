@@ -19,6 +19,9 @@ const TERMINATING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP
 struct Display {
     enabled: bool,
     deadline: Instant,
+    /// Set by `finish`; afterwards nothing is drawn, so a signal arriving
+    /// between the final erase and process exit cannot leave output behind.
+    finished: bool,
 }
 
 impl Display {
@@ -35,12 +38,20 @@ impl Display {
     /// Hides the cursor on every draw, so a job that moves from the background
     /// to the foreground (`fg`) ends up hidden without separate bookkeeping.
     fn draw(&self) {
+        if self.finished {
+            return;
+        }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         self.write(&format!("{CLEAR_LINE}{HIDE_CURSOR}{}", format_remaining(remaining)));
     }
 
     fn erase(&self) {
         self.write(&format!("{CLEAR_LINE}{SHOW_CURSOR}"));
+    }
+
+    fn finish(&mut self) {
+        self.erase();
+        self.finished = true;
     }
 }
 
@@ -144,6 +155,7 @@ fn main() -> ExitCode {
     let display = Arc::new(Mutex::new(Display {
         enabled: io::stderr().is_terminal(),
         deadline,
+        finished: false,
     }));
     spawn_signal_thread(Arc::clone(&display));
 
@@ -158,7 +170,7 @@ fn main() -> ExitCode {
         thread::sleep(remaining - next_change);
     }
 
-    display.lock().unwrap().erase();
+    display.lock().unwrap().finish();
     ExitCode::SUCCESS
 }
 
