@@ -1,0 +1,189 @@
+//! vsleep: sleep for a number of seconds while showing a countdown.
+//!
+//! The countdown is drawn on stderr (only when it is a terminal) and is
+//! erased when the sleep finishes or when the process is interrupted.
+
+use std::io::{self, IsTerminal, Write};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CLEAR_LINE: &str = "\r\x1b[2K";
+const HIDE_CURSOR: &str = "\x1b[?25l";
+const SHOW_CURSOR: &str = "\x1b[?25h";
+
+/// Signals that terminate the countdown (after cleaning up the terminal).
+const TERMINATING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+struct Display {
+    enabled: bool,
+    deadline: Instant,
+}
+
+impl Display {
+    fn write(&self, s: &str) {
+        if self.enabled {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(s.as_bytes());
+            let _ = err.flush();
+        }
+    }
+
+    fn draw(&self) {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        self.write(&format!("{CLEAR_LINE}{}", format_remaining(remaining)));
+    }
+
+    fn start(&self) {
+        self.write(HIDE_CURSOR);
+    }
+
+    fn erase(&self) {
+        self.write(&format!("{CLEAR_LINE}{SHOW_CURSOR}"));
+    }
+}
+
+/// Whole seconds left, rounded up, so the display ends on "1" and never shows "0".
+fn ceil_secs(d: Duration) -> u64 {
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
+}
+
+fn format_remaining(d: Duration) -> String {
+    let s = ceil_secs(d);
+    let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else if m > 0 {
+        format!("{m}:{s:02}")
+    } else {
+        format!("{s}")
+    }
+}
+
+/// Parses "10", "2.5", "90s", "5m", "1.5h", "1d".
+fn parse_duration(arg: &str) -> Option<Duration> {
+    let (num, mult) = match arg.char_indices().last()? {
+        (i, 's') => (&arg[..i], 1.0),
+        (i, 'm') => (&arg[..i], 60.0),
+        (i, 'h') => (&arg[..i], 3600.0),
+        (i, 'd') => (&arg[..i], 86400.0),
+        _ => (arg, 1.0),
+    };
+    let secs = num.parse::<f64>().ok()? * mult;
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+fn sigset(signals: &[libc::c_int]) -> libc::sigset_t {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for &sig in signals {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
+    }
+}
+
+/// Handles signals synchronously on a dedicated thread. All handled signals are
+/// blocked in every other thread, so no async-signal-safety concerns arise.
+fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
+    let mut all = TERMINATING.to_vec();
+    all.push(libc::SIGTSTP);
+    let set = sigset(&all);
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+
+    thread::spawn(move || loop {
+        let mut sig: libc::c_int = 0;
+        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+            continue;
+        }
+        let guard = display.lock().unwrap_or_else(|e| e.into_inner());
+        guard.erase();
+        if sig == libc::SIGTSTP {
+            // Suspend with the terminal clean; redraw once continued.
+            unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+            guard.start();
+            guard.draw();
+            continue;
+        }
+        // Die from the signal itself so the parent shell sees the real cause.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            let one = sigset(&[sig]);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
+            libc::raise(sig);
+            libc::_exit(128 + sig);
+        }
+    });
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let total = match args.as_slice() {
+        [_, arg] => match parse_duration(arg) {
+            Some(d) => d,
+            None => {
+                eprintln!("vsleep: invalid duration: {arg}");
+                return ExitCode::from(2);
+            }
+        },
+        _ => {
+            eprintln!("usage: vsleep SECONDS  (suffixes s, m, h, d allowed)");
+            return ExitCode::from(2);
+        }
+    };
+
+    let display = Arc::new(Mutex::new(Display {
+        enabled: io::stderr().is_terminal(),
+        deadline: Instant::now() + total,
+    }));
+    spawn_signal_thread(Arc::clone(&display));
+
+    let deadline = {
+        let d = display.lock().unwrap();
+        d.start();
+        d.deadline
+    };
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        display.lock().unwrap().draw();
+        // Sleep until the displayed number would change (or the deadline).
+        let next_change = Duration::from_secs(ceil_secs(remaining) - 1);
+        thread::sleep(remaining - next_change);
+    }
+
+    display.lock().unwrap().erase();
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("10"), Some(Duration::from_secs(10)));
+        assert_eq!(parse_duration("2.5"), Some(Duration::from_millis(2500)));
+        assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("5m"), Some(Duration::from_secs(300)));
+        assert_eq!(parse_duration("1d"), Some(Duration::from_secs(86400)));
+        assert_eq!(parse_duration("-1"), None);
+        assert_eq!(parse_duration("abc"), None);
+        assert_eq!(parse_duration(""), None);
+    }
+
+    #[test]
+    fn formats_remaining() {
+        assert_eq!(format_remaining(Duration::from_millis(100)), "1");
+        assert_eq!(format_remaining(Duration::from_secs(59)), "59");
+        assert_eq!(format_remaining(Duration::from_secs(60)), "1:00");
+        assert_eq!(format_remaining(Duration::from_secs(3661)), "1:01:01");
+    }
+}
