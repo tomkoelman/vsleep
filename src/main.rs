@@ -25,31 +25,41 @@ struct Display {
     /// Set by `finish`; afterwards nothing is drawn, so a signal arriving
     /// between the final erase and process exit cannot leave output behind.
     finished: bool,
+    /// True while a countdown is on screen; `erase` is a no-op otherwise, so
+    /// a run that never drew (e.g. `vsleep 0`) writes nothing at all.
+    drawn: bool,
 }
 
 impl Display {
     /// Writes only while we own the terminal: a background job (started with
     /// `&`, or resumed with `bg`) must not draw over or clear the shell prompt.
-    fn write(&self, s: &str) {
-        if self.enabled && is_foreground() {
-            let mut err = io::stderr().lock();
-            let _ = err.write_all(s.as_bytes());
-            let _ = err.flush();
+    /// Returns whether anything was written.
+    fn write(&self, s: &str) -> bool {
+        if !(self.enabled && is_foreground()) {
+            return false;
         }
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(s.as_bytes());
+        let _ = err.flush();
+        true
     }
 
     /// Hides the cursor on every draw, so a job that moves from the background
     /// to the foreground (`fg`) ends up hidden without separate bookkeeping.
-    fn draw(&self) {
+    fn draw(&mut self) {
         if self.finished {
             return;
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        self.write(&format!("{CLEAR_LINE}{HIDE_CURSOR}{}", format_remaining(remaining)));
+        let text = format!("{CLEAR_LINE}{HIDE_CURSOR}{}", format_remaining(remaining));
+        self.drawn |= self.write(&text);
     }
 
-    fn erase(&self) {
-        self.write(&format!("{CLEAR_LINE}{SHOW_CURSOR}"));
+    fn erase(&mut self) {
+        if self.drawn {
+            self.write(&format!("{CLEAR_LINE}{SHOW_CURSOR}"));
+            self.drawn = false;
+        }
     }
 
     fn finish(&mut self) {
@@ -119,7 +129,7 @@ fn spawn_signal_thread(display: Arc<Mutex<Display>>) {
         if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
             continue;
         }
-        let guard = display.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = display.lock().unwrap_or_else(|e| e.into_inner());
         guard.erase();
         if sig == libc::SIGTSTP {
             // Suspend with the terminal clean; redraw once continued (a no-op
@@ -164,6 +174,7 @@ fn main() -> ExitCode {
         enabled: io::stderr().is_terminal(),
         deadline,
         finished: false,
+        drawn: false,
     }));
     spawn_signal_thread(Arc::clone(&display));
 
