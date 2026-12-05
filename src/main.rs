@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const USAGE: &str = "usage: vsleep SECONDS  (suffixes s, m, h, d allowed)";
+
 const CLEAR_LINE: &str = "\r\x1b[2K";
 const HIDE_CURSOR: &str = "\x1b[?25l";
 const SHOW_CURSOR: &str = "\x1b[?25h";
@@ -146,8 +149,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        [_] => {
+            eprintln!("vsleep {VERSION}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
         _ => {
-            eprintln!("usage: vsleep SECONDS  (suffixes s, m, h, d allowed)");
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
